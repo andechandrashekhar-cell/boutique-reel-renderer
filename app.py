@@ -16,6 +16,7 @@ RENDER_SECRET = os.environ.get("RENDER_API_SECRET", "")
 OUTPUT_DIR = "/tmp/renders"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
+
 class RenderRequest(BaseModel):
     boutique_name: str = "Pair2Style"
     location_line: str = "Kukatpally, Hyderabad"
@@ -25,6 +26,7 @@ class RenderRequest(BaseModel):
     caption_line1: str = ""
     caption_line2: str = ""
     audio_url: str = ""
+
 
 def cleanup_old_renders(max_age_sec: int = 900):
     now = time.time()
@@ -36,16 +38,19 @@ def cleanup_old_renders(max_age_sec: int = 900):
     except Exception:
         pass
 
+
 def normalize_drive_url(url: str) -> str:
     if not url:
         return ""
+    drive_host = "drive" + ".google.com"
     m = re.search(r"/d/([a-zA-Z0-9_-]{20,})", url)
     if m:
-        return f"https://google.com{m.group(1)}"
+        return f"https://{drive_host}/uc?export=download&id={m.group(1)}"
     m2 = re.search(r"[?&]id=([a-zA-Z0-9_-]{20,})", url)
-    if m2 and "https://google.com" in url:
-        return f"https://google.com{m2.group(1)}"
+    if m2 and drive_host in url:
+        return f"https://{drive_host}/uc?export=download&id={m2.group(1)}"
     return url
+
 
 def download_file(url: str, dest_path: str) -> bool:
     if not url:
@@ -66,6 +71,7 @@ def download_file(url: str, dest_path: str) -> bool:
         pass
     return False
 
+
 def load_font(paths, size):
     for p in paths:
         if os.path.exists(p):
@@ -74,6 +80,7 @@ def load_font(paths, size):
             except Exception:
                 pass
     return ImageFont.load_default()
+
 
 def resolve_caption_font_and_text(caption: str):
     has_telugu = bool(re.search(r"[\u0C00-\u0C7F]", caption))
@@ -127,6 +134,7 @@ def resolve_caption_font_and_text(caption: str):
     ], 36)
     return font, caption.strip()
 
+
 def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, caption: str, is_hook: bool):
     W, H = 1080, 1920
     canvas = Image.new("RGBA", (W, H), (12, 10, 9, 255))
@@ -165,13 +173,11 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     ], 24)
 
-    # Top Header Bar (0..175)
     draw.rectangle([(0, 0), (W, 175)], fill=(12, 10, 9, 255))
     draw.line([(0, 174), (W, 174)], fill=(212, 175, 55, 255), width=3)
     draw.text((W // 2, 68), brand.upper(), font=serif_bold, fill=(245, 230, 200, 255), anchor="mm")
     draw.text((W // 2, 128), "BESPOKE COUTURE STUDIO", font=serif_sub, fill=(212, 175, 55, 255), anchor="mm")
 
-    # Middle Badge or Multi-Language Lower-Third Card
     if is_hook:
         draw.rounded_rectangle([(200, 1480), (880, 1570)], radius=45, fill=(15, 12, 10, 230), outline=(212, 175, 55, 255), width=3)
         draw.text((W // 2, 1525), "RAW FABRIC  •  COUTURE", font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
@@ -195,7 +201,6 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
         draw.rounded_rectangle([(50, 1475), (1030, 1685)], radius=24, fill=(15, 12, 10, 225), outline=(212, 175, 55, 255), width=3)
         draw.multiline_text((W // 2, 1580), display_text, font=caption_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
 
-    # Bottom Footer Banner (1755..1920)
     draw.rectangle([(0, 1755), (W, H)], fill=(12, 10, 9, 255))
     draw.line([(0, 1755), (W, 1755)], fill=(212, 175, 55, 255), width=3)
     draw.text((W // 2, 1812), location, font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
@@ -203,11 +208,11 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
 
     canvas.convert("RGB").save(out_path, "JPEG", quality=92)
     canvas.close()
-
 @app.get("/")
 def health():
     cleanup_old_renders()
     return {"status": "ok", "service": "Boutique FFmpeg Reel Renderer"}
+
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
@@ -241,7 +246,6 @@ def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
         make_framed_slide(raw_l1, slide2, req.boutique_name, req.location_line, req.caption_line1, False)
         make_framed_slide(raw_l2, slide3, req.boutique_name, req.location_line, req.caption_line2, False)
 
-        # Low-memory FFmpeg pipeline (<120MB RAM, ~8s render)
         clip1 = os.path.join(work_dir, "clip1.mp4")
         clip2 = os.path.join(work_dir, "clip2.mp4")
         clip3 = os.path.join(work_dir, "clip3.mp4")
@@ -256,31 +260,38 @@ def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
             "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "12", "-i", slide2,
             "-vf", "fade=t=in:st=0:d=0.6,fade=t=out:st=11.4:d=0.6,format=yuv420p",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip2
-], check=True)
-subprocess.run([
-"ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "12", "-i", slide3,
-"-vf", "fade=t=in:st=0:d=0.6,format=yuv420p",
-"-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip3
-], check=True)
-concat_list = os.path.join(work_dir, "concat.txt")
-with open(concat_list, "w") as f:
-f.write(f"file '{clip1}'\nfile '{clip2}'\nfile '{clip3}'\n")
-merged_video = os.path.join(work_dir, "merged.mp4")
-subprocess.run([
-"ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
-"-c", "copy", merged_video
-], check=True)
-final_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}_final.mp4")
-audio_file = os.path.join(work_dir, "audio.mp3")
-if req.audio_url and download_file(req.audio_url, audio_file):
-subprocess.run([
-"ffmpeg", "-y", "-i", merged_video, "-i", audio_file,
-"-t", "28", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", final_mp4
-], check=True)
-else:
-shutil.copy(merged_video, final_mp4)
-shutil.rmtree(work_dir, ignore_errors=True)
-return FileResponse(final_mp4, media_type="video/mp4", filename=f"reel_{job_id}.mp4")
-except Exception as e:
-shutil.rmtree(work_dir, ignore_errors=True)
-raise HTTPException(status_code=500, detail=str(e))
+        ], check=True)
+
+        subprocess.run([
+            "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "12", "-i", slide3,
+            "-vf", "fade=t=in:st=0:d=0.6,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip3
+        ], check=True)
+
+        concat_list = os.path.join(work_dir, "concat.txt")
+        with open(concat_list, "w") as f:
+            f.write(f"file '{clip1}'\nfile '{clip2}'\nfile '{clip3}'\n")
+
+        merged_video = os.path.join(work_dir, "merged.mp4")
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
+            "-c", "copy", merged_video
+        ], check=True)
+
+        final_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}_final.mp4")
+        audio_file = os.path.join(work_dir, "audio.mp3")
+
+        if req.audio_url and download_file(req.audio_url, audio_file):
+            subprocess.run([
+                "ffmpeg", "-y", "-i", merged_video, "-i", audio_file,
+                "-t", "28", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", final_mp4
+            ], check=True)
+        else:
+            shutil.copy(merged_video, final_mp4)
+
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return FileResponse(final_mp4, media_type="video/mp4", filename=f"reel_{job_id}.mp4")
+
+    except Exception as e:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(e))
