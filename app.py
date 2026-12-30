@@ -1,302 +1,333 @@
 import os
 import re
-import time
 import uuid
 import shutil
+import tempfile
 import subprocess
+from typing import Optional
 import requests
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-app = FastAPI()
+app = FastAPI(title="Boutique Reel Renderer", version="3.5")
 
-RENDER_SECRET = os.environ.get("RENDER_API_SECRET", "")
-OUTPUT_DIR = "/tmp/renders"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+API_SECRET = os.getenv("RENDER_API_SECRET", "").strip()
+
+FONT_PATHS = {
+    "telugu": "/usr/share/fonts/truetype/noto/NotoSansTelugu-Bold.ttf",
+    "devanagari": "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+    "tamil": "/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf",
+    "kannada": "/usr/share/fonts/truetype/noto/NotoSansKannada-Bold.ttf",
+    "latin_bold": "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "latin_reg": "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+}
+
+SCRIPT_RANGES = {
+    "telugu": (0x0C00, 0x0C7F),
+    "devanagari": (0x0900, 0x097F),
+    "tamil": (0x0B80, 0x0BFF),
+    "kannada": (0x0C80, 0x0CFF),
+}
+
 
 class RenderRequest(BaseModel):
     boutique_name: str = "Pair2Style"
     location_line: str = "Kukatpally, Hyderabad"
     hook_cloth_url: str
     look1_url: str
-    look2_url: str = ""
+    look2_url: str
     hook_caption: str = ""
     caption_line1: str = ""
     caption_line2: str = ""
-    audio_url: str = ""
+    audio_url: Optional[str] = ""
 
-def cleanup_old_renders(max_age_sec: int = 900):
-    now = time.time()
+
+def detect_script(text: str) -> str:
+    counts = {k: 0 for k in SCRIPT_RANGES}
+    for ch in text:
+        cp = ord(ch)
+        for script_name, (low, high) in SCRIPT_RANGES.items():
+            if low <= cp <= high:
+                counts[script_name] += 1
+    best_script = max(counts, key=counts.get)
+    if counts[best_script] > 0:
+        return best_script
+    return "latin_bold"
+
+
+def sanitize_text_for_script(text: str) -> str:
+    clean = (text or "").replace("&", " and ").strip()
+    if not clean:
+        return ""
+    script = detect_script(clean)
+    if script in SCRIPT_RANGES:
+        low, high = SCRIPT_RANGES[script]
+        # Strip Latin words/slugs (e.g. "fabric-print") that lack glyphs in Indic Noto fonts
+        clean = re.sub(r"[A-Za-z]+(?:[-_][A-Za-z]+)*", " ", clean)
+        allowed_chars = []
+        for ch in clean:
+            cp = ord(ch)
+            if (
+                (low <= cp <= high)
+                or ch.isdigit()
+                or ch in " .,!?:;•|/()'\""
+                or cp in (0x200C, 0x200D)
+            ):
+                allowed_chars.append(ch)
+            elif ch == "-":
+                allowed_chars.append(" ")
+        clean = "".join(allowed_chars)
+        clean = re.sub(r"\s{2,}", " ", clean).strip()
+    return clean
+
+
+def load_font(font_key: str, size: int) -> ImageFont.FreeTypeFont:
+    path = FONT_PATHS.get(font_key, FONT_PATHS["latin_bold"])
+    if not os.path.exists(path):
+        path = FONT_PATHS["latin_bold"]
     try:
-        for fname in os.listdir(OUTPUT_DIR):
-            fpath = os.path.join(OUTPUT_DIR, fname)
-            if os.path.isfile(fpath) and (now - os.path.getmtime(fpath)) > max_age_sec:
-                os.remove(fpath)
+        return ImageFont.truetype(path, size=size)
     except Exception:
-        pass
+        return ImageFont.load_default()
 
-def normalize_drive_url(url: str) -> str:
+
+def extract_drive_file_id(url: str) -> str:
     if not url:
         return ""
-    drive_host = "drive" + ".google.com"
-    m = re.search(r"/d/([a-zA-Z0-9_-]{20,})", url)
+    m = re.search(r"/file/d/([a-zA-Z0-9_-]+)", url)
     if m:
-        return f"https://{drive_host}/uc?export=download&id={m.group(1)}"
-    m2 = re.search(r"[?&]id=([a-zA-Z0-9_-]{20,})", url)
-    if m2 and drive_host in url:
-        return f"https://{drive_host}/uc?export=download&id={m2.group(1)}"
-    return url
+        return m.group(1)
+    m = re.search(r"[?&]id=([a-zA-Z0-9_-]+)", url)
+    if m:
+        return m.group(1)
+    return ""
 
-def download_file(url: str, dest_path: str) -> bool:
+
+def download_file(url: str, dest_path: str) -> None:
     if not url:
-        return False
-    clean_url = normalize_drive_url(url.strip())
-    try:
-        session = requests.Session()
-        r = session.get(clean_url, timeout=45, allow_redirects=True)
-        if (
-            r.status_code == 200
-            and len(r.content) > 500
-            and not r.content[:15].lower().startswith(b"<!doctype html")
-        ):
-            with open(dest_path, "wb") as f:
-                f.write(r.content)
-            return True
-    except Exception:
-        pass
-    return False
+        raise ValueError("Empty download URL provided.")
+    file_id = extract_drive_file_id(url)
+    download_url = f"https://google.com{file_id}" if file_id else url
 
-def load_font(paths, size):
-    for p in paths:
-        if os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
+    session = requests.Session()
+    resp = session.get(download_url, stream=True, timeout=45)
+    resp.raise_for_status()
 
-def resolve_caption_font_and_text(caption: str):
-    has_telugu = bool(re.search(r"[\u0C00-\u0C7F]", caption))
-    has_hindi = bool(re.search(r"[\u0900-\u097F]", caption))
-    has_tamil = bool(re.search(r"[\u0B80-\u0BFF]", caption))
-    has_kannada = bool(re.search(r"[\u0C80-\u0CFF]", caption))
+    for key, val in resp.cookies.items():
+        if key.startswith("download_warning"):
+            resp = session.get(f"{download_url}&confirm={val}", stream=True, timeout=45)
+            resp.raise_for_status()
+            break
 
-    if has_telugu:
-        font = load_font([
-            "/usr/share/fonts/truetype/noto/NotoSansTelugu-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf"
-        ], 36)
-        clean = caption.replace("&", " • ")
-        clean = re.sub(r"[A-Za-z]+", "", clean)
-        clean = re.sub(r"\s{2,}", " ", clean).strip()
-        return font, clean
-
-    if has_hindi:
-        font = load_font([
-            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"
-        ], 36)
-        clean = caption.replace("&", " • ")
-        clean = re.sub(r"[A-Za-z]+", "", clean)
-        clean = re.sub(r"\s{2,}", " ", clean).strip()
-        return font, clean
-
-    if has_tamil:
-        font = load_font([
-            "/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"
-        ], 34)
-        clean = caption.replace("&", " • ")
-        clean = re.sub(r"[A-Za-z]+", "", clean)
-        clean = re.sub(r"\s{2,}", " ", clean).strip()
-        return font, clean
-
-    if has_kannada:
-        font = load_font([
-            "/usr/share/fonts/truetype/noto/NotoSansKannada-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf"
-        ], 34)
-        clean = caption.replace("&", " • ")
-        clean = re.sub(r"[A-Za-z]+", "", clean)
-        clean = re.sub(r"\s{2,}", " ", clean).strip()
-        return font, clean
-
-    font = load_font([
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    ], 35)
-    return font, caption.strip()
-
-def wrap_caption_lines(text: str, max_chars: int = 38) -> str:
+    with open(dest_path, "wb") as f:
+        for chunk in resp.iter_content(chunk_size=65536):
+            if chunk:
+                f.write(chunk)
+def wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> list:
     words = text.split()
+    if not words:
+        return []
     lines = []
-    cur = ""
-    for w in words:
-        test = (cur + " " + w).strip()
-        if len(test) <= max_chars:
-            cur = test
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = candidate
         else:
-            if cur:
-                lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    return "\n".join(lines[:2])
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines[:2]
 
-def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, caption: str, is_hook: bool):
+
+def fit_cover_image(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    src_w, src_h = img.size
+    scale = max(target_w / src_w, target_h / src_h)
+    new_w = int(round(src_w * scale))
+    new_h = int(round(src_h * scale))
+    resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    left = (new_w - target_w) // 2
+    top = (new_h - target_h) // 2
+    return resized.crop((left, top, left + target_w, left + target_h))
+
+
+def fit_contain_image(img: Image.Image, max_w: int, max_h: int) -> Image.Image:
+    src_w, src_h = img.size
+    scale = min(max_w / src_w, max_h / src_h)
+    new_w = int(round(src_w * scale))
+    new_h = int(round(src_h * scale))
+    return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+
+def compose_slide_frame(
+    image_path: str,
+    boutique_name: str,
+    location_line: str,
+    caption_text: str,
+    out_path: str,
+    is_full_bleed: bool = False,
+) -> None:
     W, H = 1080, 1920
-    canvas = Image.new("RGBA", (W, H), (12, 10, 9, 255))
+    gold = (228, 195, 130)
+    cream = (248, 242, 230)
+    dark_bg = (16, 13, 11)
 
-    src = Image.open(img_path).convert("RGBA")
-    if is_hook:
-        vp_h = 1580
-        scale = max(W / src.width, vp_h / src.height)
-        nw, nh = int(src.width * scale), int(src.height * scale)
-        resized = src.resize((nw, nh), Image.LANCZOS)
-        left = (nw - W) // 2
-        top = (nh - vp_h) // 2
-        cropped = resized.crop((left, top, left + W, top + vp_h))
-        canvas.paste(cropped, (0, 175))
+    src = Image.open(image_path).convert("RGB")
+    canvas = Image.new("RGB", (W, H), dark_bg)
+
+    if is_full_bleed:
+        bg = fit_cover_image(src, W, H)
+        canvas.paste(bg, (0, 0))
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        odraw.rectangle([0, 0, W, 195], fill=(12, 10, 8, 215))
+        odraw.rectangle([0, 1525, W, H], fill=(12, 10, 8, 225))
+        canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
     else:
-        vp_h = 1365
-        scale = min(W / src.width, vp_h / src.height)
-        nw, nh = int(src.width * scale), int(src.height * scale)
-        resized = src.resize((nw, nh), Image.LANCZOS)
-        x_off = (W - nw) // 2
-        y_off = 175 + (vp_h - nh) // 2
-        canvas.paste(resized, (x_off, y_off))
+        blurred = fit_cover_image(src, W, H).filter(ImageFilter.GaussianBlur(radius=28))
+        dimmer = Image.new("RGBA", (W, H), (14, 11, 9, 165))
+        canvas = Image.alpha_composite(blurred.convert("RGBA"), dimmer).convert("RGB")
 
-    src.close()
+        frame_top, frame_bottom = 175, 1540
+        frame_h = frame_bottom - frame_top
+        frame_w = 960
+        contained = fit_contain_image(src, frame_w, frame_h)
+        paste_x = (W - contained.width) // 2
+        paste_y = frame_top + (frame_h - contained.height) // 2
+
+        draw_border = ImageDraw.Draw(canvas)
+        draw_border.rectangle(
+            [paste_x - 3, paste_y - 3, paste_x + contained.width + 3, paste_y + contained.height + 3],
+            outline=gold,
+            width=2,
+        )
+        canvas.paste(contained, (paste_x, paste_y))
+
     draw = ImageDraw.Draw(canvas)
 
-    serif_bold = load_font([
-        "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
-    ], 52)
-    serif_sub = load_font([
-        "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
-    ], 24)
-    footer_sub = load_font([
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-    ], 24)
+    # Top Header: Boutique Name + Subtitle
+    brand_font = load_font("latin_bold", 50)
+    sub_font = load_font("latin_reg", 24)
+    brand_clean = (boutique_name or "PAIR2STYLE").upper()
+    b_box = draw.textbbox((0, 0), brand_clean, font=brand_font)
+    draw.text(((W - (b_box[2] - b_box[0])) // 2, 42), brand_clean, font=brand_font, fill=gold)
 
-    # Top Header Bar (0..175)
-    draw.rectangle([(0, 0), (W, 175)], fill=(12, 10, 9, 255))
-    draw.line([(0, 174), (W, 174)], fill=(212, 175, 55, 255), width=3)
-    draw.text((W // 2, 68), brand.upper(), font=serif_bold, fill=(245, 230, 200, 255), anchor="mm")
-    draw.text((W // 2, 128), "BESPOKE COUTURE STUDIO", font=serif_sub, fill=(212, 175, 55, 255), anchor="mm")
+    sub_text = "BESPOKE COUTURE STUDIO"
+    s_box = draw.textbbox((0, 0), sub_text, font=sub_font)
+    draw.text(((W - (s_box[2] - s_box[0])) // 2, 108), sub_text, font=sub_font, fill=cream)
 
-    # Slide 1 Cloth-Feature Hook Card OR Slides 2 & 3 Dedicated Lower-Third Band
-    if is_hook:
-        if caption:
-            caption_font, clean_caption = resolve_caption_font_and_text(caption)
-            display_text = wrap_caption_lines(clean_caption, 38)
-            draw.rounded_rectangle([(50, 1475), (1030, 1685)], radius=24, fill=(15, 12, 10, 235), outline=(212, 175, 55, 255), width=3)
-            draw.multiline_text((W // 2, 1580), display_text, font=caption_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
-        else:
-            draw.rounded_rectangle([(200, 1480), (880, 1570)], radius=45, fill=(15, 12, 10, 230), outline=(212, 175, 55, 255), width=3)
-            draw.text((W // 2, 1525), "RAW FABRIC  •  COUTURE", font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
-    elif caption:
-        caption_font, clean_caption = resolve_caption_font_and_text(caption)
-        display_text = wrap_caption_lines(clean_caption, 38)
-        draw.rounded_rectangle([(50, 1545), (1030, 1745)], radius=24, fill=(15, 12, 10, 235), outline=(212, 175, 55, 255), width=3)
-        draw.multiline_text((W // 2, 1645), display_text, font=caption_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
+    # Lower-Third Caption Card (y = 1548..1742) — completely below mannequin shoes
+    card_x1, card_y1, card_x2, card_y2 = 64, 1548, W - 64, 1742
+    draw.rounded_rectangle(
+        [card_x1, card_y1, card_x2, card_y2],
+        radius=22,
+        fill=(20, 16, 13),
+        outline=gold,
+        width=3,
+    )
 
-    # Bottom Footer Banner (1755..1920)
-    draw.rectangle([(0, 1755), (W, H)], fill=(12, 10, 9, 255))
-    draw.line([(0, 1755), (W, 1755)], fill=(212, 175, 55, 255), width=3)
-    draw.text((W // 2, 1812), location, font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
-    draw.text((W // 2, 1865), "Custom Stitching  •  Bridal & Festive Collections", font=footer_sub, fill=(212, 175, 55, 255), anchor="mm")
+    clean_caption = sanitize_text_for_script(caption_text)
+    if clean_caption:
+        script_key = detect_script(clean_caption)
+        cap_font = load_font(script_key, 40)
+        lines = wrap_text_lines(draw, clean_caption, cap_font, (card_x2 - card_x1) - 64)
+        line_h = 54
+        total_h = len(lines) * line_h
+        start_y = card_y1 + ((card_y2 - card_y1) - total_h) // 2 - 4
+        for idx, line in enumerate(lines):
+            l_box = draw.textbbox((0, 0), line, font=cap_font)
+            lx = (W - (l_box[2] - l_box[0])) // 2
+            draw.text((lx, start_y + idx * line_h), line, font=cap_font, fill=(255, 250, 240))
 
-    canvas.convert("RGB").save(out_path, "JPEG", quality=92)
-    canvas.close()
+    # Footer: Location & Tagline
+    loc_font = load_font("latin_bold", 26)
+    tag_font = load_font("latin_reg", 23)
+    loc_clean = (location_line or "Kukatpally, Hyderabad").strip()
+    loc_box = draw.textbbox((0, 0), loc_clean, font=loc_font)
+    draw.text(((W - (loc_box[2] - loc_box[0])) // 2, 1776), loc_clean, font=loc_font, fill=gold)
+
+    tagline = "Custom Stitching  •  Bridal & Festive Collections"
+    t_box = draw.textbbox((0, 0), tagline, font=tag_font)
+    draw.text(((W - (t_box[2] - t_box[0])) // 2, 1818), tagline, font=tag_font, fill=cream)
+
+    canvas.save(out_path, format="JPEG", quality=92)
+
+
 @app.get("/")
-def health():
-    cleanup_old_renders()
-    return {"status": "ok", "service": "Boutique FFmpeg Reel Renderer"}
+def health_check():
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.5"}
+
 
 @app.post("/render")
-def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
-    if RENDER_SECRET and x_api_key != RENDER_SECRET:
-        raise HTTPException(status_code=401, detail="Invalid API Secret")
+def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default="")):
+    if API_SECRET and x_api_key != API_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid API key")
 
-    cleanup_old_renders()
-    job_id = str(uuid.uuid4())[:8]
-    work_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(work_dir, exist_ok=True)
-
+    work_dir = tempfile.mkdtemp(prefix="reel_")
     try:
-        raw_hook = os.path.join(work_dir, "raw_hook.jpg")
-        raw_l1 = os.path.join(work_dir, "raw_l1.jpg")
-        raw_l2 = os.path.join(work_dir, "raw_l2.jpg")
+        raw1 = os.path.join(work_dir, "raw1.jpg")
+        raw2 = os.path.join(work_dir, "raw2.jpg")
+        raw3 = os.path.join(work_dir, "raw3.jpg")
 
-        if not download_file(req.hook_cloth_url, raw_hook):
-            raise HTTPException(status_code=400, detail="Failed to download hook_cloth_url")
-        if not download_file(req.look1_url, raw_l1):
-            raise HTTPException(status_code=400, detail="Failed to download look1_url")
-
-        has_l2 = download_file(req.look2_url, raw_l2) if req.look2_url else False
-        if not has_l2:
-            shutil.copy(raw_l1, raw_l2)
+        download_file(req.hook_cloth_url, raw1)
+        download_file(req.look1_url, raw2)
+        download_file(req.look2_url, raw3)
 
         slide1 = os.path.join(work_dir, "slide1.jpg")
         slide2 = os.path.join(work_dir, "slide2.jpg")
         slide3 = os.path.join(work_dir, "slide3.jpg")
 
-        make_framed_slide(raw_hook, slide1, req.boutique_name, req.location_line, req.hook_caption, True)
-        make_framed_slide(raw_l1, slide2, req.boutique_name, req.location_line, req.caption_line1, False)
-        make_framed_slide(raw_l2, slide3, req.boutique_name, req.location_line, req.caption_line2, False)
+        compose_slide_frame(raw1, req.boutique_name, req.location_line, req.hook_caption, slide1, is_full_bleed=True)
+        compose_slide_frame(raw2, req.boutique_name, req.location_line, req.caption_line1, slide2, is_full_bleed=False)
+        compose_slide_frame(raw3, req.boutique_name, req.location_line, req.caption_line2, slide3, is_full_bleed=False)
 
-        clip1 = os.path.join(work_dir, "clip1.mp4")
-        clip2 = os.path.join(work_dir, "clip2.mp4")
-        clip3 = os.path.join(work_dir, "clip3.mp4")
+        concat_txt = os.path.join(work_dir, "slides.txt")
+        with open(concat_txt, "w", encoding="utf-8") as f:
+            f.write(f"file '{slide1}'\nduration 4\n")
+            f.write(f"file '{slide2}'\nduration 12\n")
+            f.write(f"file '{slide3}'\nduration 12\n")
+            f.write(f"file '{slide3}'\n")
 
-        subprocess.run([
-            "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "4", "-i", slide1,
-            "-vf", "fade=t=out:st=3.4:d=0.6,format=yuv420p",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip1
-        ], check=True)
+        out_mp4 = os.path.join("/tmp", f"reel_{uuid.uuid4().hex}.mp4")
+        has_audio = False
+        audio_path = os.path.join(work_dir, "bg_audio.mp3")
+        if req.audio_url and req.audio_url.strip():
+            try:
+                download_file(req.audio_url.strip(), audio_path)
+                if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1024:
+                    has_audio = True
+            except Exception:
+                has_audio = False
 
-        subprocess.run([
-            "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "12", "-i", slide2,
-            "-vf", "fade=t=in:st=0:d=0.6,fade=t=out:st=11.4:d=0.6,format=yuv420p",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip2
-        ], check=True)
-
-        subprocess.run([
-            "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "12", "-i", slide3,
-            "-vf", "fade=t=in:st=0:d=0.6,format=yuv420p",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip3
-        ], check=True)
-
-        concat_list = os.path.join(work_dir, "concat.txt")
-        with open(concat_list, "w") as f:
-            f.write(f"file '{clip1}'\nfile '{clip2}'\nfile '{clip3}'\n")
-
-        merged_video = os.path.join(work_dir, "merged.mp4")
-        subprocess.run([
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
-            "-c", "copy", merged_video
-        ], check=True)
-
-        final_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}_final.mp4")
-        audio_file = os.path.join(work_dir, "audio.mp3")
-
-        if req.audio_url and download_file(req.audio_url, audio_file):
-            subprocess.run([
-                "ffmpeg", "-y", "-i", merged_video, "-i", audio_file,
-                "-t", "28", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", final_mp4
-            ], check=True)
+        if has_audio:
+            cmd = [
+                "ffmpeg", "-y", "-threads", "1",
+                "-f", "concat", "-safe", "0", "-i", concat_txt,
+                "-stream_loop", "-1", "-i", audio_path,
+                "-t", "28",
+                "-vf", "fps=24,format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:a", "aac", "-b:a", "128k", "-shortest",
+                out_mp4,
+            ]
         else:
-            shutil.copy(merged_video, final_mp4)
+            cmd = [
+                "ffmpeg", "-y", "-threads", "1",
+                "-f", "concat", "-safe", "0", "-i", concat_txt,
+                "-t", "28",
+                "-vf", "fps=24,format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-an",
+                out_mp4,
+            ]
 
-        shutil.rmtree(work_dir, ignore_errors=True)
-        return FileResponse(final_mp4, media_type="video/mp4", filename=f"reel_{job_id}.mp4")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not os.path.exists(out_mp4):
+            return JSONResponse(status_code=500, content={"error": "FFmpeg failed", "stderr": proc.stderr[-500:]})
 
-    except Exception as e:
+        return FileResponse(out_mp4, media_type="video/mp4", filename="final_reel.mp4")
+    finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-        raise HTTPException(status_code=500, detail=str(e))
