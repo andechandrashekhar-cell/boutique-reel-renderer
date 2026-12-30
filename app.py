@@ -22,6 +22,7 @@ class RenderRequest(BaseModel):
     hook_cloth_url: str
     look1_url: str
     look2_url: str = ""
+    hook_caption: str = ""
     caption_line1: str = ""
     caption_line2: str = ""
     audio_url: str = ""
@@ -128,6 +129,22 @@ def resolve_caption_font_and_text(caption: str):
     ], 35)
     return font, caption.strip()
 
+def wrap_caption_lines(text: str, max_chars: int = 38) -> str:
+    words = text.split()
+    lines = []
+    cur = ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        if len(test) <= max_chars:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return "\n".join(lines[:2])
+
 def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, caption: str, is_hook: bool):
     W, H = 1080, 1920
     canvas = Image.new("RGBA", (W, H), (12, 10, 9, 255))
@@ -143,7 +160,6 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
         cropped = resized.crop((left, top, left + W, top + vp_h))
         canvas.paste(cropped, (0, 175))
     else:
-        # Dedicated upper viewport (y=175..1540) so shoes are never covered by caption card
         vp_h = 1365
         scale = min(W / src.width, vp_h / src.height)
         nw, nh = int(src.width * scale), int(src.height * scale)
@@ -174,27 +190,19 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
     draw.text((W // 2, 68), brand.upper(), font=serif_bold, fill=(245, 230, 200, 255), anchor="mm")
     draw.text((W // 2, 128), "BESPOKE COUTURE STUDIO", font=serif_sub, fill=(212, 175, 55, 255), anchor="mm")
 
-    # Middle Badge or Dedicated Lower-Third Caption Band (y=1545..1745)
+    # Slide 1 Cloth-Feature Hook Card OR Slides 2 & 3 Dedicated Lower-Third Band
     if is_hook:
-        draw.rounded_rectangle([(200, 1480), (880, 1570)], radius=45, fill=(15, 12, 10, 230), outline=(212, 175, 55, 255), width=3)
-        draw.text((W // 2, 1525), "RAW FABRIC  •  COUTURE", font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
+        if caption:
+            caption_font, clean_caption = resolve_caption_font_and_text(caption)
+            display_text = wrap_caption_lines(clean_caption, 38)
+            draw.rounded_rectangle([(50, 1475), (1030, 1685)], radius=24, fill=(15, 12, 10, 235), outline=(212, 175, 55, 255), width=3)
+            draw.multiline_text((W // 2, 1580), display_text, font=caption_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
+        else:
+            draw.rounded_rectangle([(200, 1480), (880, 1570)], radius=45, fill=(15, 12, 10, 230), outline=(212, 175, 55, 255), width=3)
+            draw.text((W // 2, 1525), "RAW FABRIC  •  COUTURE", font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
     elif caption:
         caption_font, clean_caption = resolve_caption_font_and_text(caption)
-        words = clean_caption.split()
-        lines = []
-        cur = ""
-        for w in words:
-            test = (cur + " " + w).strip()
-            if len(test) <= 38:
-                cur = test
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = w
-        if cur:
-            lines.append(cur)
-        display_text = "\n".join(lines[:2])
-
+        display_text = wrap_caption_lines(clean_caption, 38)
         draw.rounded_rectangle([(50, 1545), (1030, 1745)], radius=24, fill=(15, 12, 10, 235), outline=(212, 175, 55, 255), width=3)
         draw.multiline_text((W // 2, 1645), display_text, font=caption_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
 
@@ -205,7 +213,8 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
     draw.text((W // 2, 1865), "Custom Stitching  •  Bridal & Festive Collections", font=footer_sub, fill=(212, 175, 55, 255), anchor="mm")
 
     canvas.convert("RGB").save(out_path, "JPEG", quality=92)
-    canvas.close()@app.get("/")
+    canvas.close()
+@app.get("/")
 def health():
     cleanup_old_renders()
     return {"status": "ok", "service": "Boutique FFmpeg Reel Renderer"}
@@ -238,7 +247,7 @@ def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
         slide2 = os.path.join(work_dir, "slide2.jpg")
         slide3 = os.path.join(work_dir, "slide3.jpg")
 
-        make_framed_slide(raw_hook, slide1, req.boutique_name, req.location_line, "", True)
+        make_framed_slide(raw_hook, slide1, req.boutique_name, req.location_line, req.hook_caption, True)
         make_framed_slide(raw_l1, slide2, req.boutique_name, req.location_line, req.caption_line1, False)
         make_framed_slide(raw_l2, slide3, req.boutique_name, req.location_line, req.caption_line2, False)
 
@@ -291,4 +300,3 @@ def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
     except Exception as e:
         shutil.rmtree(work_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=str(e))
-
