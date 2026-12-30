@@ -3,6 +3,7 @@ import re
 import uuid
 import shutil
 import tempfile
+import traceback
 import subprocess
 from typing import Optional
 import requests
@@ -11,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-app = FastAPI(title="Boutique Reel Renderer", version="3.6")
+app = FastAPI(title="Boutique Reel Renderer", version="3.7")
 
 API_SECRET = os.getenv("RENDER_API_SECRET", "").strip()
 
@@ -31,7 +32,6 @@ SCRIPT_RANGES = {
     "kannada": (0x0C80, 0x0CFF),
 }
 
-
 class RenderRequest(BaseModel):
     boutique_name: str = "Pair2Style"
     location_line: str = "Kukatpally, Hyderabad"
@@ -42,7 +42,6 @@ class RenderRequest(BaseModel):
     caption_line1: str = ""
     caption_line2: str = ""
     audio_url: Optional[str] = ""
-
 
 def detect_script(text: str) -> str:
     counts = {k: 0 for k in SCRIPT_RANGES}
@@ -55,7 +54,6 @@ def detect_script(text: str) -> str:
     if counts[best_script] > 0:
         return best_script
     return "latin_bold"
-
 
 def sanitize_text_for_script(text: str) -> str:
     clean = (text or "").replace("&", " and ").strip()
@@ -81,7 +79,6 @@ def sanitize_text_for_script(text: str) -> str:
         clean = re.sub(r"\s{2,}", " ", clean).strip()
     return clean
 
-
 def load_font(font_key: str, size: int) -> ImageFont.FreeTypeFont:
     path = FONT_PATHS.get(font_key, FONT_PATHS["latin_bold"])
     if not os.path.exists(path):
@@ -90,7 +87,6 @@ def load_font(font_key: str, size: int) -> ImageFont.FreeTypeFont:
         return ImageFont.truetype(path, size=size)
     except Exception:
         return ImageFont.load_default()
-
 
 def extract_drive_file_id(url: str) -> str:
     if not url:
@@ -102,7 +98,6 @@ def extract_drive_file_id(url: str) -> str:
     if m:
         return m.group(1)
     return ""
-
 
 def download_file(url: str, dest_path: str) -> None:
     if not url:
@@ -128,6 +123,14 @@ def download_file(url: str, dest_path: str) -> None:
         for chunk in resp.iter_content(chunk_size=65536):
             if chunk:
                 f.write(chunk)
+
+def is_valid_image(path: str) -> bool:
+    try:
+        with Image.open(path) as im:
+            im.verify()
+        return True
+    except Exception:
+        return False
 def wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> list:
     words = text.split()
     if not words:
@@ -145,7 +148,6 @@ def wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTy
     lines.append(current)
     return lines[:2]
 
-
 def fit_cover_image(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
     src_w, src_h = img.size
     scale = max(target_w / src_w, target_h / src_h)
@@ -156,14 +158,12 @@ def fit_cover_image(img: Image.Image, target_w: int, target_h: int) -> Image.Ima
     top = (new_h - target_h) // 2
     return resized.crop((left, top, left + target_w, left + target_h))
 
-
 def fit_contain_image(img: Image.Image, max_w: int, max_h: int) -> Image.Image:
     src_w, src_h = img.size
     scale = min(max_w / src_w, max_h / src_h)
     new_w = int(round(src_w * scale))
     new_h = int(round(src_h * scale))
     return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
 
 def compose_slide_frame(
     image_path: str,
@@ -211,7 +211,6 @@ def compose_slide_frame(
 
     draw = ImageDraw.Draw(canvas)
 
-    # Top Header: Boutique Name + Subtitle
     brand_font = load_font("latin_bold", 50)
     sub_font = load_font("latin_reg", 24)
     brand_clean = (boutique_name or "PAIR2STYLE").upper()
@@ -222,7 +221,6 @@ def compose_slide_frame(
     s_box = draw.textbbox((0, 0), sub_text, font=sub_font)
     draw.text(((W - (s_box[2] - s_box[0])) // 2, 108), sub_text, font=sub_font, fill=cream)
 
-    # Lower-Third Caption Card (y = 1548..1742) — completely below mannequin shoes
     card_x1, card_y1, card_x2, card_y2 = 64, 1548, W - 64, 1742
     draw.rounded_rectangle(
         [card_x1, card_y1, card_x2, card_y2],
@@ -245,7 +243,6 @@ def compose_slide_frame(
             lx = (W - (l_box[2] - l_box[0])) // 2
             draw.text((lx, start_y + idx * line_h), line, font=cap_font, fill=(255, 250, 240))
 
-    # Footer: Location & Tagline
     loc_font = load_font("latin_bold", 26)
     tag_font = load_font("latin_reg", 23)
     loc_clean = (location_line or "Kukatpally, Hyderabad").strip()
@@ -258,11 +255,9 @@ def compose_slide_frame(
 
     canvas.save(out_path, format="JPEG", quality=92)
 
-
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.6"}
-
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.7"}
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default="")):
@@ -275,9 +270,23 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
         raw2 = os.path.join(work_dir, "raw2.jpg")
         raw3 = os.path.join(work_dir, "raw3.jpg")
 
-        download_file(req.hook_cloth_url, raw1)
         download_file(req.look1_url, raw2)
-        download_file(req.look2_url, raw3)
+        if not is_valid_image(raw2):
+            return JSONResponse(status_code=400, content={"error": "look1_url is not a valid image", "url": req.look1_url})
+
+        try:
+            download_file(req.look2_url, raw3)
+            if not is_valid_image(raw3):
+                shutil.copyfile(raw2, raw3)
+        except Exception:
+            shutil.copyfile(raw2, raw3)
+
+        try:
+            download_file(req.hook_cloth_url, raw1)
+            if not is_valid_image(raw1):
+                shutil.copyfile(raw2, raw1)
+        except Exception:
+            shutil.copyfile(raw2, raw1)
 
         slide1 = os.path.join(work_dir, "slide1.jpg")
         slide2 = os.path.join(work_dir, "slide2.jpg")
@@ -332,5 +341,10 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
             return JSONResponse(status_code=500, content={"error": "FFmpeg failed", "stderr": proc.stderr[-500:]})
 
         return FileResponse(out_mp4, media_type="video/mp4", filename="final_reel.mp4")
+    except Exception as exc:
+        return JSONResponse(
+            status_code=500,
+            content={"error": str(exc), "trace": traceback.format_exc()[-600:]},
+        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
