@@ -1,0 +1,232 @@
+import os
+import re
+import uuid
+import shutil
+import subprocess
+import requests
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from PIL import Image, ImageDraw, ImageFont
+
+app = FastAPI()
+
+RENDER_SECRET = os.environ.get("RENDER_API_SECRET", "")
+OUTPUT_DIR = "/tmp/renders"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+class RenderRequest(BaseModel):
+    boutique_name: str = "Pair2Style"
+    location_line: str = "Kukatpally, Hyderabad"
+    hook_cloth_url: str
+    look1_url: str
+    look2_url: str = ""
+    caption_line1: str = ""
+    caption_line2: str = ""
+    audio_url: str = ""
+
+
+def normalize_drive_url(url: str) -> str:
+    if not url:
+        return ""
+    m = re.search(r"/d/([a-zA-Z0-9_-]{20,})", url)
+    if m:
+        return f"https://google.com{m.group(1)}"
+    m2 = re.search(r"[?&]id=([a-zA-Z0-9_-]{20,})", url)
+    if m2 and "https://google.com" in url:
+        return f"https://google.com{m2.group(1)}"
+    return url
+
+
+def download_file(url: str, dest_path: str) -> bool:
+    if not url:
+        return False
+    clean_url = normalize_drive_url(url.strip())
+    try:
+        session = requests.Session()
+        r = session.get(clean_url, timeout=45, allow_redirects=True)
+        if r.status_code == 200 and len(r.content) > 500 and not r.content[:15].lower().startswith(b"<!doctype html"):
+            with open(dest_path, "wb") as f:
+                f.write(r.content)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def load_font(paths, size):
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, caption: str, is_hook: bool):
+    W, H = 1080, 1920
+    canvas = Image.new("RGBA", (W, H), (12, 10, 9, 255))
+
+    src = Image.open(img_path).convert("RGBA")
+    vp_h = 1580
+    if is_hook:
+        scale = max(W / src.width, vp_h / src.height)
+        nw, nh = int(src.width * scale), int(src.height * scale)
+        resized = src.resize((nw, nh), Image.LANCZOS)
+        left = (nw - W) // 2
+        top = (nh - vp_h) // 2
+        cropped = resized.crop((left, top, left + W, top + vp_h))
+        canvas.paste(cropped, (0, 175))
+    else:
+        scale = min(W / src.width, vp_h / src.height)
+        nw, nh = int(src.width * scale), int(src.height * scale)
+        resized = src.resize((nw, nh), Image.LANCZOS)
+        x_off = (W - nw) // 2
+        y_off = 175 + (vp_h - nh) // 2
+        canvas.paste(resized, (x_off, y_off))
+
+    draw = ImageDraw.Draw(canvas)
+
+    serif_bold = load_font([
+        "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
+    ], 52)
+    serif_sub = load_font([
+        "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
+    ], 24)
+    telugu_font = load_font([
+        "/usr/share/fonts/truetype/noto/NotoSansTelugu-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    ], 38)
+    footer_sub = load_font([
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    ], 24)
+
+    # Top Header Bar (0..175)
+    draw.rectangle([(0, 0), (W, 175)], fill=(12, 10, 9, 255))
+    draw.line([(0, 174), (W, 174)], fill=(212, 175, 55, 255), width=3)
+    draw.text((W // 2, 68), brand.upper(), font=serif_bold, fill=(245, 230, 200, 255), anchor="mm")
+    draw.text((W // 2, 128), "BESPOKE COUTURE STUDIO", font=serif_sub, fill=(212, 175, 55, 255), anchor="mm")
+
+    # Middle Badge or Telugu Lower-Third Card
+    if is_hook:
+        draw.rounded_rectangle([(200, 1480), (880, 1570)], radius=45, fill=(15, 12, 10, 230), outline=(212, 175, 55, 255), width=3)
+        draw.text((W // 2, 1525), "RAW FABRIC  •  COUTURE", font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
+    elif caption:
+        words = caption.split()
+        lines = []
+        cur = ""
+        for w in words:
+            test = (cur + " " + w).strip()
+            if len(test) <= 38:
+                cur = test
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        display_text = "\n".join(lines[:2])
+
+        draw.rounded_rectangle([(50, 1475), (1030, 1685)], radius=24, fill=(15, 12, 10, 225), outline=(212, 175, 55, 255), width=3)
+        draw.multiline_text((W // 2, 1580), display_text, font=telugu_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
+
+    # Bottom Footer Banner (1755..1920)
+    draw.rectangle([(0, 1755), (W, H)], fill=(12, 10, 9, 255))
+    draw.line([(0, 1755), (W, 1755)], fill=(212, 175, 55, 255), width=3)
+    draw.text((W // 2, 1812), location, font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
+    draw.text((W // 2, 1865), "Custom Stitching  •  Bridal & Festive Collections", font=footer_sub, fill=(212, 175, 55, 255), anchor="mm")
+
+    canvas.convert("RGB").save(out_path, "JPEG", quality=95)
+
+
+@app.get("/")
+def health():
+    return {"status": "ok", "service": "Boutique FFmpeg Reel Renderer"}
+
+
+@app.post("/render")
+def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
+    if RENDER_SECRET and x_api_key != RENDER_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid API Secret")
+
+    job_id = str(uuid.uuid4())[:8]
+    work_dir = os.path.join(OUTPUT_DIR, job_id)
+    os.makedirs(work_dir, exist_ok=True)
+
+    try:
+        raw_hook = os.path.join(work_dir, "raw_hook.jpg")
+        raw_l1 = os.path.join(work_dir, "raw_l1.jpg")
+        raw_l2 = os.path.join(work_dir, "raw_l2.jpg")
+
+        if not download_file(req.hook_cloth_url, raw_hook):
+            raise HTTPException(status_code=400, detail="Failed to download hook_cloth_url")
+        if not download_file(req.look1_url, raw_l1):
+            raise HTTPException(status_code=400, detail="Failed to download look1_url")
+
+        has_l2 = download_file(req.look2_url, raw_l2) if req.look2_url else False
+        if not has_l2:
+            shutil.copy(raw_l1, raw_l2)
+
+        slide1 = os.path.join(work_dir, "slide1.jpg")
+        slide2 = os.path.join(work_dir, "slide2.jpg")
+        slide3 = os.path.join(work_dir, "slide3.jpg")
+
+        make_framed_slide(raw_hook, slide1, req.boutique_name, req.location_line, "", True)
+        make_framed_slide(raw_l1, slide2, req.boutique_name, req.location_line, req.caption_line1, False)
+        make_framed_slide(raw_l2, slide3, req.boutique_name, req.location_line, req.caption_line2, False)
+
+        clip1 = os.path.join(work_dir, "clip1.mp4")
+        clip2 = os.path.join(work_dir, "clip2.mp4")
+        clip3 = os.path.join(work_dir, "clip3.mp4")
+
+        subprocess.run([
+            "ffmpeg", "-y", "-loop", "1", "-i", slide1,
+            "-vf", "zoompan=z='min(zoom+0.0012,1.12)':d=120:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,fade=t=out:st=3.4:d=0.6",
+            "-t", "4", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", clip1
+        ], check=True)
+
+        subprocess.run([
+            "ffmpeg", "-y", "-loop", "1", "-i", slide2,
+            "-vf", "zoompan=z='min(zoom+0.0004,1.06)':d=360:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,fade=t=in:st=0:d=0.6,fade=t=out:st=11.4:d=0.6",
+            "-t", "12", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", clip2
+        ], check=True)
+
+        subprocess.run([
+            "ffmpeg", "-y", "-loop", "1", "-i", slide3,
+            "-vf", "zoompan=z='if(lte(zoom,1.0),1.06,max(1.001,zoom-0.0004))':d=360:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,fade=t=in:st=0:d=0.6",
+            "-t", "12", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", clip3
+        ], check=True)
+
+        concat_list = os.path.join(work_dir, "concat.txt")
+        with open(concat_list, "w") as f:
+            f.write(f"file '{clip1}'\nfile '{clip2}'\nfile '{clip3}'\n")
+
+        merged_video = os.path.join(work_dir, "merged.mp4")
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
+            "-c", "copy", merged_video
+        ], check=True)
+
+        final_mp4 = os.path.join(OUTPUT_DIR, f"{job_id}_final.mp4")
+        audio_file = os.path.join(work_dir, "audio.mp3")
+
+        if req.audio_url and download_file(req.audio_url, audio_file):
+            subprocess.run([
+                "ffmpeg", "-y", "-i", merged_video, "-i", audio_file,
+                "-t", "28", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", final_mp4
+            ], check=True)
+        else:
+            shutil.copy(merged_video, final_mp4)
+
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return FileResponse(final_mp4, media_type="video/mp4", filename=f"reel_{job_id}.mp4")
+
+    except Exception as e:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(e))
