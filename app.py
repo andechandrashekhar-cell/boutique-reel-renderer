@@ -16,7 +16,6 @@ RENDER_SECRET = os.environ.get("RENDER_API_SECRET", "")
 OUTPUT_DIR = "/tmp/renders"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-
 class RenderRequest(BaseModel):
     boutique_name: str = "Pair2Style"
     location_line: str = "Kukatpally, Hyderabad"
@@ -27,7 +26,6 @@ class RenderRequest(BaseModel):
     caption_line2: str = ""
     audio_url: str = ""
 
-
 def cleanup_old_renders(max_age_sec: int = 900):
     now = time.time()
     try:
@@ -37,7 +35,6 @@ def cleanup_old_renders(max_age_sec: int = 900):
                 os.remove(fpath)
     except Exception:
         pass
-
 
 def normalize_drive_url(url: str) -> str:
     if not url:
@@ -50,7 +47,6 @@ def normalize_drive_url(url: str) -> str:
     if m2 and drive_host in url:
         return f"https://{drive_host}/uc?export=download&id={m2.group(1)}"
     return url
-
 
 def download_file(url: str, dest_path: str) -> bool:
     if not url:
@@ -71,7 +67,6 @@ def download_file(url: str, dest_path: str) -> bool:
         pass
     return False
 
-
 def load_font(paths, size):
     for p in paths:
         if os.path.exists(p):
@@ -80,7 +75,6 @@ def load_font(paths, size):
             except Exception:
                 pass
     return ImageFont.load_default()
-
 
 def resolve_caption_font_and_text(caption: str):
     has_telugu = bool(re.search(r"[\u0C00-\u0C7F]", caption))
@@ -92,7 +86,7 @@ def resolve_caption_font_and_text(caption: str):
         font = load_font([
             "/usr/share/fonts/truetype/noto/NotoSansTelugu-Bold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansTelugu-Regular.ttf"
-        ], 38)
+        ], 36)
         clean = caption.replace("&", " • ")
         clean = re.sub(r"[A-Za-z]+", "", clean)
         clean = re.sub(r"\s{2,}", " ", clean).strip()
@@ -102,7 +96,7 @@ def resolve_caption_font_and_text(caption: str):
         font = load_font([
             "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"
-        ], 38)
+        ], 36)
         clean = caption.replace("&", " • ")
         clean = re.sub(r"[A-Za-z]+", "", clean)
         clean = re.sub(r"\s{2,}", " ", clean).strip()
@@ -112,7 +106,7 @@ def resolve_caption_font_and_text(caption: str):
         font = load_font([
             "/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"
-        ], 35)
+        ], 34)
         clean = caption.replace("&", " • ")
         clean = re.sub(r"[A-Za-z]+", "", clean)
         clean = re.sub(r"\s{2,}", " ", clean).strip()
@@ -122,7 +116,7 @@ def resolve_caption_font_and_text(caption: str):
         font = load_font([
             "/usr/share/fonts/truetype/noto/NotoSansKannada-Bold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansKannada-Regular.ttf"
-        ], 35)
+        ], 34)
         clean = caption.replace("&", " • ")
         clean = re.sub(r"[A-Za-z]+", "", clean)
         clean = re.sub(r"\s{2,}", " ", clean).strip()
@@ -131,17 +125,16 @@ def resolve_caption_font_and_text(caption: str):
     font = load_font([
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    ], 36)
+    ], 35)
     return font, caption.strip()
-
 
 def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, caption: str, is_hook: bool):
     W, H = 1080, 1920
     canvas = Image.new("RGBA", (W, H), (12, 10, 9, 255))
 
     src = Image.open(img_path).convert("RGBA")
-    vp_h = 1580
     if is_hook:
+        vp_h = 1580
         scale = max(W / src.width, vp_h / src.height)
         nw, nh = int(src.width * scale), int(src.height * scale)
         resized = src.resize((nw, nh), Image.LANCZOS)
@@ -150,6 +143,8 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
         cropped = resized.crop((left, top, left + W, top + vp_h))
         canvas.paste(cropped, (0, 175))
     else:
+        # Dedicated upper viewport (y=175..1540) so shoes are never covered by caption card
+        vp_h = 1365
         scale = min(W / src.width, vp_h / src.height)
         nw, nh = int(src.width * scale), int(src.height * scale)
         resized = src.resize((nw, nh), Image.LANCZOS)
@@ -173,11 +168,13 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     ], 24)
 
+    # Top Header Bar (0..175)
     draw.rectangle([(0, 0), (W, 175)], fill=(12, 10, 9, 255))
     draw.line([(0, 174), (W, 174)], fill=(212, 175, 55, 255), width=3)
     draw.text((W // 2, 68), brand.upper(), font=serif_bold, fill=(245, 230, 200, 255), anchor="mm")
     draw.text((W // 2, 128), "BESPOKE COUTURE STUDIO", font=serif_sub, fill=(212, 175, 55, 255), anchor="mm")
 
+    # Middle Badge or Dedicated Lower-Third Caption Band (y=1545..1745)
     if is_hook:
         draw.rounded_rectangle([(200, 1480), (880, 1570)], radius=45, fill=(15, 12, 10, 230), outline=(212, 175, 55, 255), width=3)
         draw.text((W // 2, 1525), "RAW FABRIC  •  COUTURE", font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
@@ -198,9 +195,10 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
             lines.append(cur)
         display_text = "\n".join(lines[:2])
 
-        draw.rounded_rectangle([(50, 1475), (1030, 1685)], radius=24, fill=(15, 12, 10, 225), outline=(212, 175, 55, 255), width=3)
-        draw.multiline_text((W // 2, 1580), display_text, font=caption_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
+        draw.rounded_rectangle([(50, 1545), (1030, 1745)], radius=24, fill=(15, 12, 10, 235), outline=(212, 175, 55, 255), width=3)
+        draw.multiline_text((W // 2, 1645), display_text, font=caption_font, fill=(255, 246, 218, 255), anchor="mm", align="center", spacing=12)
 
+    # Bottom Footer Banner (1755..1920)
     draw.rectangle([(0, 1755), (W, H)], fill=(12, 10, 9, 255))
     draw.line([(0, 1755), (W, 1755)], fill=(212, 175, 55, 255), width=3)
     draw.text((W // 2, 1812), location, font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
@@ -208,11 +206,10 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
 
     canvas.convert("RGB").save(out_path, "JPEG", quality=92)
     canvas.close()
-@app.get("/")
+    @app.get("/")
 def health():
     cleanup_old_renders()
     return {"status": "ok", "service": "Boutique FFmpeg Reel Renderer"}
-
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
@@ -295,3 +292,4 @@ def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
     except Exception as e:
         shutil.rmtree(work_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=str(e))
+
