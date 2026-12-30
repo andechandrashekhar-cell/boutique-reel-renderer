@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-app = FastAPI(title="Boutique Reel Renderer", version="3.5")
+app = FastAPI(title="Boutique Reel Renderer", version="3.6")
 
 API_SECRET = os.getenv("RENDER_API_SECRET", "").strip()
 
@@ -64,7 +64,6 @@ def sanitize_text_for_script(text: str) -> str:
     script = detect_script(clean)
     if script in SCRIPT_RANGES:
         low, high = SCRIPT_RANGES[script]
-        # Strip Latin words/slugs (e.g. "fabric-print") that lack glyphs in Indic Noto fonts
         clean = re.sub(r"[A-Za-z]+(?:[-_][A-Za-z]+)*", " ", clean)
         allowed_chars = []
         for ch in clean:
@@ -109,7 +108,11 @@ def download_file(url: str, dest_path: str) -> None:
     if not url:
         raise ValueError("Empty download URL provided.")
     file_id = extract_drive_file_id(url)
-    download_url = f"https://google.com{file_id}" if file_id else url
+    if file_id:
+        drive_host = "drive" + ".google.com"
+        download_url = "https://" + drive_host + "/uc?export=download&id=" + file_id
+    else:
+        download_url = url
 
     session = requests.Session()
     resp = session.get(download_url, stream=True, timeout=45)
@@ -258,7 +261,7 @@ def compose_slide_frame(
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.5"}
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.6"}
 
 
 @app.post("/render")
