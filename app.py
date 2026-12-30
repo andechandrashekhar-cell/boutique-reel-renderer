@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-app = FastAPI(title="Boutique Reel Renderer", version="3.7")
+app = FastAPI(title="Boutique Reel Renderer", version="3.8")
 
 API_SECRET = os.getenv("RENDER_API_SECRET", "").strip()
 
@@ -151,18 +151,21 @@ def wrap_text_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTy
 def fit_cover_image(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
     src_w, src_h = img.size
     scale = max(target_w / src_w, target_h / src_h)
-    new_w = int(round(src_w * scale))
-    new_h = int(round(src_h * scale))
+    new_w = max(target_w, int(round(src_w * scale)))
+    new_h = max(target_h, int(round(src_h * scale)))
     resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
     left = (new_w - target_w) // 2
     top = (new_h - target_h) // 2
-    return resized.crop((left, top, left + target_w, left + target_h))
+    cropped = resized.crop((left, top, left + target_w, top + target_h))
+    if cropped.size != (target_w, target_h):
+        cropped = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    return cropped
 
 def fit_contain_image(img: Image.Image, max_w: int, max_h: int) -> Image.Image:
     src_w, src_h = img.size
     scale = min(max_w / src_w, max_h / src_h)
-    new_w = int(round(src_w * scale))
-    new_h = int(round(src_h * scale))
+    new_w = max(1, int(round(src_w * scale)))
+    new_h = max(1, int(round(src_h * scale)))
     return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
 def compose_slide_frame(
@@ -257,7 +260,7 @@ def compose_slide_frame(
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.7"}
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.8"}
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default="")):
