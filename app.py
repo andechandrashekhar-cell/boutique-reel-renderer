@@ -205,8 +205,7 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
     draw.text((W // 2, 1865), "Custom Stitching  •  Bridal & Festive Collections", font=footer_sub, fill=(212, 175, 55, 255), anchor="mm")
 
     canvas.convert("RGB").save(out_path, "JPEG", quality=92)
-    canvas.close()
-    @app.get("/")
+    canvas.close()@app.get("/")
 def health():
     cleanup_old_renders()
     return {"status": "ok", "service": "Boutique FFmpeg Reel Renderer"}
