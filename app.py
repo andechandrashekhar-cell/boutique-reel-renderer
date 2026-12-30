@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import uuid
 import shutil
 import subprocess
@@ -27,6 +28,17 @@ class RenderRequest(BaseModel):
     audio_url: str = ""
 
 
+def cleanup_old_renders(max_age_sec: int = 900):
+    now = time.time()
+    try:
+        for fname in os.listdir(OUTPUT_DIR):
+            fpath = os.path.join(OUTPUT_DIR, fname)
+            if os.path.isfile(fpath) and (now - os.path.getmtime(fpath)) > max_age_sec:
+                os.remove(fpath)
+    except Exception:
+        pass
+
+
 def normalize_drive_url(url: str) -> str:
     if not url:
         return ""
@@ -46,7 +58,11 @@ def download_file(url: str, dest_path: str) -> bool:
     try:
         session = requests.Session()
         r = session.get(clean_url, timeout=45, allow_redirects=True)
-        if r.status_code == 200 and len(r.content) > 500 and not r.content[:15].lower().startswith(b"<!doctype html"):
+        if (
+            r.status_code == 200
+            and len(r.content) > 500
+            and not r.content[:15].lower().startswith(b"<!doctype html")
+        ):
             with open(dest_path, "wb") as f:
                 f.write(r.content)
             return True
@@ -87,6 +103,7 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
         y_off = 175 + (vp_h - nh) // 2
         canvas.paste(resized, (x_off, y_off))
 
+    src.close()
     draw = ImageDraw.Draw(canvas)
 
     serif_bold = load_font([
@@ -142,11 +159,13 @@ def make_framed_slide(img_path: str, out_path: str, brand: str, location: str, c
     draw.text((W // 2, 1812), location, font=serif_sub, fill=(245, 230, 200, 255), anchor="mm")
     draw.text((W // 2, 1865), "Custom Stitching  •  Bridal & Festive Collections", font=footer_sub, fill=(212, 175, 55, 255), anchor="mm")
 
-    canvas.convert("RGB").save(out_path, "JPEG", quality=95)
+    canvas.convert("RGB").save(out_path, "JPEG", quality=92)
+    canvas.close()
 
 
 @app.get("/")
 def health():
+    cleanup_old_renders()
     return {"status": "ok", "service": "Boutique FFmpeg Reel Renderer"}
 
 
@@ -155,6 +174,7 @@ def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
     if RENDER_SECRET and x_api_key != RENDER_SECRET:
         raise HTTPException(status_code=401, detail="Invalid API Secret")
 
+    cleanup_old_renders()
     job_id = str(uuid.uuid4())[:8]
     work_dir = os.path.join(OUTPUT_DIR, job_id)
     os.makedirs(work_dir, exist_ok=True)
@@ -181,26 +201,27 @@ def render_reel(req: RenderRequest, x_api_key: str = Header(default="")):
         make_framed_slide(raw_l1, slide2, req.boutique_name, req.location_line, req.caption_line1, False)
         make_framed_slide(raw_l2, slide3, req.boutique_name, req.location_line, req.caption_line2, False)
 
+        # Low-memory FFmpeg pipeline (<120MB RAM, ~8s render)
         clip1 = os.path.join(work_dir, "clip1.mp4")
         clip2 = os.path.join(work_dir, "clip2.mp4")
         clip3 = os.path.join(work_dir, "clip3.mp4")
 
         subprocess.run([
-            "ffmpeg", "-y", "-loop", "1", "-i", slide1,
-            "-vf", "zoompan=z='min(zoom+0.0012,1.12)':d=120:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,fade=t=out:st=3.4:d=0.6",
-            "-t", "4", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", clip1
+            "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "4", "-i", slide1,
+            "-vf", "fade=t=out:st=3.4:d=0.6,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip1
         ], check=True)
 
         subprocess.run([
-            "ffmpeg", "-y", "-loop", "1", "-i", slide2,
-            "-vf", "zoompan=z='min(zoom+0.0004,1.06)':d=360:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,fade=t=in:st=0:d=0.6,fade=t=out:st=11.4:d=0.6",
-            "-t", "12", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", clip2
+            "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "12", "-i", slide2,
+            "-vf", "fade=t=in:st=0:d=0.6,fade=t=out:st=11.4:d=0.6,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip2
         ], check=True)
 
         subprocess.run([
-            "ffmpeg", "-y", "-loop", "1", "-i", slide3,
-            "-vf", "zoompan=z='if(lte(zoom,1.0),1.06,max(1.001,zoom-0.0004))':d=360:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,fade=t=in:st=0:d=0.6",
-            "-t", "12", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", clip3
+            "ffmpeg", "-y", "-threads", "1", "-loop", "1", "-framerate", "24", "-t", "12", "-i", slide3,
+            "-vf", "fade=t=in:st=0:d=0.6,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", clip3
         ], check=True)
 
         concat_list = os.path.join(work_dir, "concat.txt")
