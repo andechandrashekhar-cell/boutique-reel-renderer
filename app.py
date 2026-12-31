@@ -1,3 +1,4 @@
+import gc
 import os
 import re
 import uuid
@@ -12,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-app = FastAPI(title="Boutique Reel Renderer", version="3.8")
+app = FastAPI(title="Boutique Reel Renderer", version="3.9")
 
 API_SECRET = os.getenv("RENDER_API_SECRET", "").strip()
 
@@ -257,10 +258,11 @@ def compose_slide_frame(
     draw.text(((W - (t_box[2] - t_box[0])) // 2, 1818), tagline, font=tag_font, fill=cream)
 
     canvas.save(out_path, format="JPEG", quality=92)
-
+    src.close()
+    canvas.close()
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.8"}
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.9"}
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default="")):
@@ -299,6 +301,11 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
         compose_slide_frame(raw2, req.boutique_name, req.location_line, req.caption_line1, slide2, is_full_bleed=False)
         compose_slide_frame(raw3, req.boutique_name, req.location_line, req.caption_line2, slide3, is_full_bleed=False)
 
+        for p in (raw1, raw2, raw3):
+            if os.path.exists(p):
+                os.remove(p)
+        gc.collect()
+
         concat_txt = os.path.join(work_dir, "slides.txt")
         with open(concat_txt, "w", encoding="utf-8") as f:
             f.write(f"file '{slide1}'\nduration 4\n")
@@ -306,26 +313,43 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
             f.write(f"file '{slide3}'\nduration 12\n")
             f.write(f"file '{slide3}'\n")
 
-        out_mp4 = os.path.join("/tmp", f"reel_{uuid.uuid4().hex}.mp4")
         has_audio = False
-        audio_path = os.path.join(work_dir, "bg_audio.mp3")
+        raw_audio = os.path.join(work_dir, "raw_audio.mp3")
+        trimmed_audio = os.path.join(work_dir, "trimmed_audio.m4a")
         if req.audio_url and req.audio_url.strip():
             try:
-                download_file(req.audio_url.strip(), audio_path)
-                if os.path.exists(audio_path) and os.path.getsize(audio_path) > 1024:
-                    has_audio = True
+                download_file(req.audio_url.strip(), raw_audio)
+                if os.path.exists(raw_audio) and os.path.getsize(raw_audio) > 1024:
+                    trim_cmd = [
+                        "ffmpeg", "-y", "-threads", "1",
+                        "-stream_loop", "-1", "-i", raw_audio,
+                        "-t", "28",
+                        "-vn", "-ac", "1", "-ar", "44100",
+                        "-c:a", "aac", "-b:a", "64k",
+                        trimmed_audio,
+                    ]
+                    t_proc = subprocess.run(trim_cmd, capture_output=True, text=True, timeout=60)
+                    if t_proc.returncode == 0 and os.path.exists(trimmed_audio) and os.path.getsize(trimmed_audio) > 512:
+                        has_audio = True
             except Exception:
                 has_audio = False
+            finally:
+                if os.path.exists(raw_audio):
+                    os.remove(raw_audio)
+                gc.collect()
+
+        out_mp4 = os.path.join("/tmp", f"reel_{uuid.uuid4().hex}.mp4")
 
         if has_audio:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
                 "-f", "concat", "-safe", "0", "-i", concat_txt,
-                "-stream_loop", "-1", "-i", audio_path,
+                "-i", trimmed_audio,
                 "-t", "28",
                 "-vf", "fps=24,format=yuv420p",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                "-c:a", "aac", "-b:a", "128k", "-shortest",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+                "-bufsize", "512k", "-maxrate", "1500k",
+                "-c:a", "copy", "-shortest",
                 out_mp4,
             ]
         else:
@@ -334,7 +358,8 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
                 "-f", "concat", "-safe", "0", "-i", concat_txt,
                 "-t", "28",
                 "-vf", "fps=24,format=yuv420p",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+                "-bufsize", "512k", "-maxrate", "1500k",
                 "-an",
                 out_mp4,
             ]
@@ -351,3 +376,4 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
         )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+        gc.collect()
