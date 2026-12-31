@@ -262,7 +262,7 @@ def compose_slide_frame(
     canvas.close()
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "boutique-reel-renderer", "version": "3.9"}
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "4.0"}
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default="")):
@@ -306,13 +306,6 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
                 os.remove(p)
         gc.collect()
 
-        concat_txt = os.path.join(work_dir, "slides.txt")
-        with open(concat_txt, "w", encoding="utf-8") as f:
-            f.write(f"file '{slide1}'\nduration 4\n")
-            f.write(f"file '{slide2}'\nduration 12\n")
-            f.write(f"file '{slide3}'\nduration 12\n")
-            f.write(f"file '{slide3}'\n")
-
         has_audio = False
         raw_audio = os.path.join(work_dir, "raw_audio.mp3")
         trimmed_audio = os.path.join(work_dir, "trimmed_audio.m4a")
@@ -338,15 +331,24 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
                     os.remove(raw_audio)
                 gc.collect()
 
+        # Low-RAM Ken Burns cinema zoom-in on each slide (4s + 12s + 12s = 28s @ 24fps)
+        filter_complex = (
+            "[0:v]zoompan=z='min(zoom+0.0008,1.08)':d=96:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[v0];"
+            "[1:v]zoompan=z='min(zoom+0.0003,1.08)':d=288:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[v1];"
+            "[2:v]zoompan=z='min(zoom+0.0003,1.08)':d=288:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[v2];"
+            "[v0][v1][v2]concat=n=3:v=1:a=0,format=yuv420p[vout]"
+        )
+
         out_mp4 = os.path.join("/tmp", f"reel_{uuid.uuid4().hex}.mp4")
 
         if has_audio:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-f", "concat", "-safe", "0", "-i", concat_txt,
+                "-i", slide1, "-i", slide2, "-i", slide3,
                 "-i", trimmed_audio,
+                "-filter_complex", filter_complex,
+                "-map", "[vout]", "-map", "3:a",
                 "-t", "28",
-                "-vf", "fps=24,format=yuv420p",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
                 "-bufsize", "512k", "-maxrate", "1500k",
                 "-c:a", "copy", "-shortest",
@@ -355,9 +357,10 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
         else:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-f", "concat", "-safe", "0", "-i", concat_txt,
+                "-i", slide1, "-i", slide2, "-i", slide3,
+                "-filter_complex", filter_complex,
+                "-map", "[vout]",
                 "-t", "28",
-                "-vf", "fps=24,format=yuv420p",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
                 "-bufsize", "512k", "-maxrate", "1500k",
                 "-an",
