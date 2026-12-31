@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
-app = FastAPI(title="Boutique Reel Renderer", version="3.9")
+app = FastAPI(title="Boutique Reel Renderer", version="4.1")
 
 API_SECRET = os.getenv("RENDER_API_SECRET", "").strip()
 
@@ -162,59 +162,57 @@ def fit_cover_image(img: Image.Image, target_w: int, target_h: int) -> Image.Ima
         cropped = cropped.resize((target_w, target_h), Image.Resampling.LANCZOS)
     return cropped
 
-def fit_contain_image(img: Image.Image, max_w: int, max_h: int) -> Image.Image:
+def fit_contain_on_backdrop(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    blurred = fit_cover_image(img, target_w, target_h).filter(ImageFilter.GaussianBlur(radius=24))
+    dimmer = Image.new("RGBA", (target_w, target_h), (16, 12, 10, 145))
+    bg = Image.alpha_composite(blurred.convert("RGBA"), dimmer).convert("RGB")
+
     src_w, src_h = img.size
-    scale = min(max_w / src_w, max_h / src_h)
+    scale = min(target_w / src_w, target_h / src_h)
     new_w = max(1, int(round(src_w * scale)))
     new_h = max(1, int(round(src_h * scale)))
-    return img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    contained = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    paste_x = (target_w - new_w) // 2
+    paste_y = (target_h - new_h) // 2
+    bg.paste(contained, (paste_x, paste_y))
+    return bg
 
-def compose_slide_frame(
-    image_path: str,
+def prepare_stage_subject(image_path: str, out_path: str, is_full_bleed: bool = False) -> None:
+    src = Image.open(image_path).convert("RGB")
+    if is_full_bleed:
+        stage = fit_cover_image(src, 1080, 1920)
+    else:
+        stage = fit_contain_on_backdrop(src, 960, 1365)
+    stage.save(out_path, format="JPEG", quality=92)
+    src.close()
+    stage.close()
+
+def build_overlay_png(
     boutique_name: str,
     location_line: str,
     caption_text: str,
-    out_path: str,
-    is_full_bleed: bool = False,
+    out_png_path: str,
+    draw_window_border: bool = True,
 ) -> None:
     W, H = 1080, 1920
-    gold = (228, 195, 130)
-    cream = (248, 242, 230)
-    dark_bg = (16, 13, 11)
+    gold = (228, 195, 130, 255)
+    cream = (248, 242, 230, 255)
 
-    src = Image.open(image_path).convert("RGB")
-    canvas = Image.new("RGB", (W, H), dark_bg)
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
 
-    if is_full_bleed:
-        bg = fit_cover_image(src, W, H)
-        canvas.paste(bg, (0, 0))
-        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        odraw = ImageDraw.Draw(overlay)
-        odraw.rectangle([0, 0, W, 195], fill=(12, 10, 8, 215))
-        odraw.rectangle([0, 1525, W, H], fill=(12, 10, 8, 225))
-        canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+    if draw_window_border:
+        # Dark luxury frame around the 960x1365 central camera stage (x=60..1020, y=175..1540)
+        draw.rectangle([0, 0, W, 175], fill=(14, 11, 9, 245))
+        draw.rectangle([0, 1540, W, H], fill=(14, 11, 9, 250))
+        draw.rectangle([0, 175, 60, 1540], fill=(14, 11, 9, 245))
+        draw.rectangle([1020, 175, W, 1540], fill=(14, 11, 9, 245))
+        draw.rectangle([57, 172, 1023, 1543], outline=gold, width=3)
     else:
-        blurred = fit_cover_image(src, W, H).filter(ImageFilter.GaussianBlur(radius=28))
-        dimmer = Image.new("RGBA", (W, H), (14, 11, 9, 165))
-        canvas = Image.alpha_composite(blurred.convert("RGBA"), dimmer).convert("RGB")
+        draw.rectangle([0, 0, W, 195], fill=(12, 10, 8, 220))
+        draw.rectangle([0, 1525, W, H], fill=(12, 10, 8, 230))
 
-        frame_top, frame_bottom = 175, 1540
-        frame_h = frame_bottom - frame_top
-        frame_w = 960
-        contained = fit_contain_image(src, frame_w, frame_h)
-        paste_x = (W - contained.width) // 2
-        paste_y = frame_top + (frame_h - contained.height) // 2
-
-        draw_border = ImageDraw.Draw(canvas)
-        draw_border.rectangle(
-            [paste_x - 3, paste_y - 3, paste_x + contained.width + 3, paste_y + contained.height + 3],
-            outline=gold,
-            width=2,
-        )
-        canvas.paste(contained, (paste_x, paste_y))
-
-    draw = ImageDraw.Draw(canvas)
-
+    # Top Header
     brand_font = load_font("latin_bold", 50)
     sub_font = load_font("latin_reg", 24)
     brand_clean = (boutique_name or "PAIR2STYLE").upper()
@@ -225,11 +223,12 @@ def compose_slide_frame(
     s_box = draw.textbbox((0, 0), sub_text, font=sub_font)
     draw.text(((W - (s_box[2] - s_box[0])) // 2, 108), sub_text, font=sub_font, fill=cream)
 
+    # Lower-Third Caption Card (y = 1548..1742)
     card_x1, card_y1, card_x2, card_y2 = 64, 1548, W - 64, 1742
     draw.rounded_rectangle(
         [card_x1, card_y1, card_x2, card_y2],
         radius=22,
-        fill=(20, 16, 13),
+        fill=(20, 16, 13, 255),
         outline=gold,
         width=3,
     )
@@ -245,8 +244,9 @@ def compose_slide_frame(
         for idx, line in enumerate(lines):
             l_box = draw.textbbox((0, 0), line, font=cap_font)
             lx = (W - (l_box[2] - l_box[0])) // 2
-            draw.text((lx, start_y + idx * line_h), line, font=cap_font, fill=(255, 250, 240))
+            draw.text((lx, start_y + idx * line_h), line, font=cap_font, fill=(255, 250, 240, 255))
 
+    # Footer
     loc_font = load_font("latin_bold", 26)
     tag_font = load_font("latin_reg", 23)
     loc_clean = (location_line or "Kukatpally, Hyderabad").strip()
@@ -257,12 +257,11 @@ def compose_slide_frame(
     t_box = draw.textbbox((0, 0), tagline, font=tag_font)
     draw.text(((W - (t_box[2] - t_box[0])) // 2, 1818), tagline, font=tag_font, fill=cream)
 
-    canvas.save(out_path, format="JPEG", quality=92)
-    src.close()
-    canvas.close()
+    overlay.save(out_png_path, format="PNG")
+    overlay.close()
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "boutique-reel-renderer", "version": "4.0"}
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "4.1"}
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default="")):
@@ -293,13 +292,21 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
         except Exception:
             shutil.copyfile(raw2, raw1)
 
-        slide1 = os.path.join(work_dir, "slide1.jpg")
-        slide2 = os.path.join(work_dir, "slide2.jpg")
-        slide3 = os.path.join(work_dir, "slide3.jpg")
+        subj1 = os.path.join(work_dir, "subj1.jpg")
+        subj2 = os.path.join(work_dir, "subj2.jpg")
+        subj3 = os.path.join(work_dir, "subj3.jpg")
 
-        compose_slide_frame(raw1, req.boutique_name, req.location_line, req.hook_caption, slide1, is_full_bleed=True)
-        compose_slide_frame(raw2, req.boutique_name, req.location_line, req.caption_line1, slide2, is_full_bleed=False)
-        compose_slide_frame(raw3, req.boutique_name, req.location_line, req.caption_line2, slide3, is_full_bleed=False)
+        prepare_stage_subject(raw1, subj1, is_full_bleed=True)
+        prepare_stage_subject(raw2, subj2, is_full_bleed=False)
+        prepare_stage_subject(raw3, subj3, is_full_bleed=False)
+
+        ov1 = os.path.join(work_dir, "ov1.png")
+        ov2 = os.path.join(work_dir, "ov2.png")
+        ov3 = os.path.join(work_dir, "ov3.png")
+
+        build_overlay_png(req.boutique_name, req.location_line, req.hook_caption, ov1, draw_window_border=False)
+        build_overlay_png(req.boutique_name, req.location_line, req.caption_line1, ov2, draw_window_border=True)
+        build_overlay_png(req.boutique_name, req.location_line, req.caption_line2, ov3, draw_window_border=True)
 
         for p in (raw1, raw2, raw3):
             if os.path.exists(p):
@@ -331,12 +338,34 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
                     os.remove(raw_audio)
                 gc.collect()
 
-        # Low-RAM Ken Burns cinema zoom-in on each slide (4s + 12s + 12s = 28s @ 24fps)
+        # Slide 1 (4s = 96f): Cloth macro zoom-in
+        # Slide 2 (12.4s = 298f): Front hero -> zoom blouse -> sweep waist & handbag -> sweep hem & shoes -> pull back
+        # Slide 3 (12.4s = 298f): Back hero -> zoom back neckline & latkans -> sweep rear flare & heels -> pull back
+        # Front-to-Back 3D turntable flip transition (horzclose, 0.8s overlap -> 28.0s total)
+        z_sweep = (
+            "if(lt(on,48),1.0,"
+            "if(lt(on,84),1.0+0.36*(on-48)/36,"
+            "if(lt(on,230),1.36,"
+            "if(lt(on,266),1.36-0.36*(on-230)/36,1.0))))"
+        )
+        y_sweep = (
+            "if(lt(on,84),0,"
+            "if(lt(on,230),(ih-ih/zoom)*(on-84)/146,0))"
+        )
+
         filter_complex = (
-            "[0:v]zoompan=z='min(zoom+0.0008,1.08)':d=96:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[v0];"
-            "[1:v]zoompan=z='min(zoom+0.0003,1.08)':d=288:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[v1];"
-            "[2:v]zoompan=z='min(zoom+0.0003,1.08)':d=288:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[v2];"
-            "[v0][v1][v2]concat=n=3:v=1:a=0,format=yuv420p[vout]"
+            "[0:v]zoompan=z='min(1.0+0.18*on/96,1.18)':d=96:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[c0];"
+            "[c0][3:v]overlay=0:0:format=auto[v0];"
+            f"[1:v]zoompan=z='{z_sweep}':d=298:x='iw/2-(iw/zoom/2)':y='{y_sweep}':s=960x1365:fps=24[c1];"
+            "color=c=0x100d0b:s=1080x1920:d=12.4167:r=24[bg1];"
+            "[bg1][c1]overlay=60:175[m1];"
+            "[m1][4:v]overlay=0:0:format=auto[v1];"
+            f"[2:v]zoompan=z='{z_sweep}':d=298:x='iw/2-(iw/zoom/2)':y='{y_sweep}':s=960x1365:fps=24[c2];"
+            "color=c=0x100d0b:s=1080x1920:d=12.4167:r=24[bg2];"
+            "[bg2][c2]overlay=60:175[m2];"
+            "[m2][5:v]overlay=0:0:format=auto[v2];"
+            "[v1][v2]xfade=transition=horzclose:duration=0.8:offset=11.6167[v12];"
+            "[v0][v12]concat=n=2:v=1:a=0,format=yuv420p[vout]"
         )
 
         out_mp4 = os.path.join("/tmp", f"reel_{uuid.uuid4().hex}.mp4")
@@ -344,10 +373,11 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
         if has_audio:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-i", slide1, "-i", slide2, "-i", slide3,
+                "-i", subj1, "-i", subj2, "-i", subj3,
+                "-i", ov1, "-i", ov2, "-i", ov3,
                 "-i", trimmed_audio,
                 "-filter_complex", filter_complex,
-                "-map", "[vout]", "-map", "3:a",
+                "-map", "[vout]", "-map", "6:a",
                 "-t", "28",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
                 "-bufsize", "512k", "-maxrate", "1500k",
@@ -357,7 +387,8 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
         else:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-i", slide1, "-i", slide2, "-i", slide3,
+                "-i", subj1, "-i", subj2, "-i", subj3,
+                "-i", ov1, "-i", ov2, "-i", ov3,
                 "-filter_complex", filter_complex,
                 "-map", "[vout]",
                 "-t", "28",
