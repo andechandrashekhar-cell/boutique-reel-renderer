@@ -261,7 +261,47 @@ def build_overlay_png(
     overlay.close()
 @app.get("/")
 def health_check():
-    return {"status": "ok", "service": "boutique-reel-renderer", "version": "4.1"}
+    return {"status": "ok", "service": "boutique-reel-renderer", "version": "4.2"}
+
+def render_single_motion_clip(
+    subj_path: str,
+    ov_path: str,
+    out_clip_path: str,
+    duration_sec: int,
+    z_expr: str,
+    y_expr: str,
+    stage_w: int,
+    stage_h: int,
+    pad_x: int,
+    pad_y: int,
+) -> None:
+    total_frames = duration_sec * 15
+    if pad_x == 0 and pad_y == 0:
+        vf = (
+            f"[0:v]zoompan=z='{z_expr}':d={total_frames}:x='iw/2-(iw/zoom/2)':y='{y_expr}':s={stage_w}x{stage_h}:fps=15[c];"
+            f"[c][1:v]overlay=0:0:format=auto,fps=24,format=yuv420p[vout]"
+        )
+    else:
+        vf = (
+            f"[0:v]zoompan=z='{z_expr}':d={total_frames}:x='iw/2-(iw/zoom/2)':y='{y_expr}':s={stage_w}x{stage_h}:fps=15,"
+            f"pad=1080:1920:{pad_x}:{pad_y}:color=0x100d0b[c];"
+            f"[c][1:v]overlay=0:0:format=auto,fps=24,format=yuv420p[vout]"
+        )
+
+    cmd = [
+        "ffmpeg", "-y", "-threads", "1",
+        "-i", subj_path, "-i", ov_path,
+        "-filter_complex", vf,
+        "-map", "[vout]",
+        "-t", str(duration_sec),
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+        "-bufsize", "512k", "-maxrate", "1500k",
+        "-an",
+        out_clip_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0 or not os.path.exists(out_clip_path):
+        raise RuntimeError(f"Clip encode failed: {proc.stderr[-400:]}")
 
 @app.post("/render")
 def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default="")):
@@ -313,6 +353,31 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
                 os.remove(p)
         gc.collect()
 
+        z_hook = "min(1.0+0.18*on/60,1.18)"
+        y_hook = "ih/2-(ih/zoom/2)"
+
+        z_sweep = (
+            "if(lt(on,25),1.0,"
+            "if(lt(on,50),1.0+0.36*(on-25)/25,"
+            "if(lt(on,140),1.36,"
+            "if(lt(on,165),1.36-0.36*(on-140)/25,1.0))))"
+        )
+        y_sweep = (
+            "if(lt(on,50),0,"
+            "if(lt(on,140),(ih-ih/zoom)*(on-50)/90,0))"
+        )
+
+        clip1 = os.path.join(work_dir, "c1.mp4")
+        clip2 = os.path.join(work_dir, "c2.mp4")
+        clip3 = os.path.join(work_dir, "c3.mp4")
+
+        render_single_motion_clip(subj1, ov1, clip1, 4, z_hook, y_hook, 1080, 1920, 0, 0)
+        gc.collect()
+        render_single_motion_clip(subj2, ov2, clip2, 12, z_sweep, y_sweep, 960, 1365, 60, 175)
+        gc.collect()
+        render_single_motion_clip(subj3, ov3, clip3, 12, z_sweep, y_sweep, 960, 1365, 60, 175)
+        gc.collect()
+
         has_audio = False
         raw_audio = os.path.join(work_dir, "raw_audio.mp3")
         trimmed_audio = os.path.join(work_dir, "trimmed_audio.m4a")
@@ -338,69 +403,34 @@ def render_reel(req: RenderRequest, x_api_key: Optional[str] = Header(default=""
                     os.remove(raw_audio)
                 gc.collect()
 
-        # Slide 1 (4s = 96f): Cloth macro zoom-in
-        # Slide 2 (12.4s = 298f): Front hero -> zoom blouse -> sweep waist & handbag -> sweep hem & shoes -> pull back
-        # Slide 3 (12.4s = 298f): Back hero -> zoom back neckline & latkans -> sweep rear flare & heels -> pull back
-        # Front-to-Back 3D turntable flip transition (horzclose, 0.8s overlap -> 28.0s total)
-        z_sweep = (
-            "if(lt(on,48),1.0,"
-            "if(lt(on,84),1.0+0.36*(on-48)/36,"
-            "if(lt(on,230),1.36,"
-            "if(lt(on,266),1.36-0.36*(on-230)/36,1.0))))"
-        )
-        y_sweep = (
-            "if(lt(on,84),0,"
-            "if(lt(on,230),(ih-ih/zoom)*(on-84)/146,0))"
-        )
-
-        filter_complex = (
-            "[0:v]zoompan=z='min(1.0+0.18*on/96,1.18)':d=96:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=24[c0];"
-            "[c0][3:v]overlay=0:0:format=auto[v0];"
-            f"[1:v]zoompan=z='{z_sweep}':d=298:x='iw/2-(iw/zoom/2)':y='{y_sweep}':s=960x1365:fps=24[c1];"
-            "color=c=0x100d0b:s=1080x1920:d=12.4167:r=24[bg1];"
-            "[bg1][c1]overlay=60:175[m1];"
-            "[m1][4:v]overlay=0:0:format=auto[v1];"
-            f"[2:v]zoompan=z='{z_sweep}':d=298:x='iw/2-(iw/zoom/2)':y='{y_sweep}':s=960x1365:fps=24[c2];"
-            "color=c=0x100d0b:s=1080x1920:d=12.4167:r=24[bg2];"
-            "[bg2][c2]overlay=60:175[m2];"
-            "[m2][5:v]overlay=0:0:format=auto[v2];"
-            "[v1][v2]xfade=transition=horzclose:duration=0.8:offset=11.6167[v12];"
-            "[v0][v12]concat=n=2:v=1:a=0,format=yuv420p[vout]"
-        )
+        concat_list = os.path.join(work_dir, "clips.txt")
+        with open(concat_list, "w", encoding="utf-8") as f:
+            f.write(f"file '{clip1}'\n")
+            f.write(f"file '{clip2}'\n")
+            f.write(f"file '{clip3}'\n")
 
         out_mp4 = os.path.join("/tmp", f"reel_{uuid.uuid4().hex}.mp4")
-
         if has_audio:
-            cmd = [
+            concat_cmd = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-i", subj1, "-i", subj2, "-i", subj3,
-                "-i", ov1, "-i", ov2, "-i", ov3,
+                "-f", "concat", "-safe", "0", "-i", concat_list,
                 "-i", trimmed_audio,
-                "-filter_complex", filter_complex,
-                "-map", "[vout]", "-map", "6:a",
                 "-t", "28",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
-                "-bufsize", "512k", "-maxrate", "1500k",
-                "-c:a", "copy", "-shortest",
+                "-c:v", "copy", "-c:a", "copy", "-shortest",
                 out_mp4,
             ]
         else:
-            cmd = [
+            concat_cmd = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-i", subj1, "-i", subj2, "-i", subj3,
-                "-i", ov1, "-i", ov2, "-i", ov3,
-                "-filter_complex", filter_complex,
-                "-map", "[vout]",
+                "-f", "concat", "-safe", "0", "-i", concat_list,
                 "-t", "28",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
-                "-bufsize", "512k", "-maxrate", "1500k",
-                "-an",
+                "-c:v", "copy", "-an",
                 out_mp4,
             ]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(concat_cmd, capture_output=True, text=True, timeout=60)
         if proc.returncode != 0 or not os.path.exists(out_mp4):
-            return JSONResponse(status_code=500, content={"error": "FFmpeg failed", "stderr": proc.stderr[-500:]})
+            return JSONResponse(status_code=500, content={"error": "Concat failed", "stderr": proc.stderr[-500:]})
 
         return FileResponse(out_mp4, media_type="video/mp4", filename="final_reel.mp4")
     except Exception as exc:
